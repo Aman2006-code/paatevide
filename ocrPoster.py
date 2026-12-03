@@ -66,22 +66,32 @@ def tokenize_text(text_list, rect_list, poly_list):
                 others.append(group)
         groups = others + [merged]
 
-    # 4. Order groups by font size (most important first),
-    #    keeping words inside each group in reading order
-    def position(word):
-        return word[1][1], word[1][0]
-
+    # 4. Order groups by font size
     def font_size(group):
         return np.mean([w[3] for w in group])
 
+    def reading_order(group):
+        t = np.radians(group[0][4])
+        along = np.array([np.cos(t), np.sin(t)])
+        across = np.array([-np.sin(t), np.cos(t)])
+
+        lines = []
+        for word in sorted(group, key=lambda w: w[1] @ across):
+            if lines and (word[1] - lines[-1][-1][1]) @ across <= 0.6 * word[3]:
+                lines[-1].append(word)
+            else:
+                lines.append([word])
+
+        return [w[0] for line in lines for w in sorted(line, key=lambda w: w[1] @ along)]
+
     groups.sort(key=font_size, reverse=True)
-    return [[w[0] for w in sorted(g, key=position)] for g in groups]
+    return [reading_order(g) for g in groups]
+
 
 posters_dir = Path("test posters")
 poster_details = []
 
 ocr = PaddleOCR(
-    text_det_thresh = 0.75,
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
@@ -97,7 +107,6 @@ for poster in sorted(posters_dir.iterdir()):
         extracted_text = result[0]['rec_texts']
         box = result[0]['rec_boxes']
         polys = result[0]['rec_polys']
-        temp = []
         poster_details.append(tokenize_text(extracted_text,box,polys))
 
 
