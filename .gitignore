@@ -1,0 +1,13 @@
+test_posters/
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.env
+
+# IDE
+.idea/
+.vscode/
+
+# Generated files
+*.log
