@@ -4,132 +4,78 @@ from pathlib import Path
 import filetype
 from pprint import pprint
 
-def tokenize_text(text_list,rect_list,poly_list):
-    if not (len(text_list) == len(rect_list) == len(poly_list)):
-        raise ValueError("text_list, rect_list, and poly_list must have equal lengths")
-
-    detections = []
+def tokenize_text(text_list, rect_list, poly_list):
+    # 1. Get the text, center, length, font size and angle of each word
+    words = []
     for text, rect, poly in zip(text_list, rect_list, poly_list):
         text = str(text).strip()
         if not text:
             continue
 
-        rect = np.asarray(rect, dtype=float).reshape(-1)
-        if rect.size != 4:
-            raise ValueError("Each rect must contain [x_min, y_min, x_max, y_max]")
+        pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+        if len(pts) != 4:  # fall back to the rect
+            x1, y1, x2, y2 = np.asarray(rect, dtype=float).reshape(-1)
+            pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
 
-        points = np.asarray(poly, dtype=float).reshape(-1, 2)
-        if points.shape[0] >= 4:
-            top_edge = points[1] - points[0]
-            angle = np.arctan2(top_edge[1], top_edge[0])
-            angle = (angle + np.pi / 2) % np.pi - np.pi / 2
-            width = (np.linalg.norm(points[1] - points[0]) +
-                     np.linalg.norm(points[2] - points[3])) / 2
-            height = (np.linalg.norm(points[3] - points[0]) +
-                      np.linalg.norm(points[2] - points[1])) / 2
-        else:
-            x_min, y_min, x_max, y_max = rect
-            width = x_max - x_min
-            height = y_max - y_min
-            angle = 0.0
-            points = np.array([
-                [x_min, y_min], [x_max, y_min],
-                [x_max, y_max], [x_min, y_max],
-            ])
+        along = pts[1] - pts[0]
+        across = pts[3] - pts[0]
 
-        if width <= 0 or height <= 0:
-            continue
-        detections.append({
-            "text": text,
-            "center": points.mean(axis=0),
-            "points": points,
-            "angle": angle,
-            "height": height,
-        })
+        # Vertical text: the longer side is the reading direction.
+        # A single character is skipped, as it is naturally taller than wide.
+        if len(text) > 1 and np.linalg.norm(across) > np.linalg.norm(along):
+            along, across = across, along
 
-    parent = list(range(len(detections)))
+        length = np.linalg.norm(along)
+        size = np.linalg.norm(across)  # font size
+        if length > 0 and size > 0:
+            angle = np.degrees(np.arctan2(along[1], along[0]))
+            words.append((text, pts.mean(axis=0), length, size, angle))
 
-    def find(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
+    # 2. Decide whether two words belong together
+    def related(a, b):
+        _, c1, len1, size1, a1 = a
+        _, c2, len2, size2, a2 = b
+        size = max(size1, size2)
 
-    def union(first, second):
-        first_root = find(first)
-        second_root = find(second)
-        if first_root != second_root:
-            parent[second_root] = first_root
+        # similar orientation and font size
+        if abs((a1 - a2 + 90) % 180 - 90) > 12 or min(size1, size2) < 0.7 * size:
+            return False
 
-    for i, first in enumerate(detections):
-        for j in range(i + 1, len(detections)):
-            second = detections[j]
-            angle_delta = abs(first["angle"] - second["angle"])
-            angle_delta = min(angle_delta, np.pi - angle_delta)
-            if angle_delta > np.deg2rad(12):
-                continue
+        # distance between centers, measured along and across the text direction
+        t = np.radians(a1)
+        d = c2 - c1
+        d_along = abs(d @ [np.cos(t), np.sin(t)])
+        d_across = abs(d @ [-np.sin(t), np.cos(t)])
 
-            first_height = first["height"]
-            second_height = second["height"]
-            scale = max(first_height, second_height)
-            if min(first_height, second_height) / scale < 0.7:
-                continue
+        # empty space between the two boxes
+        gap_along = d_along - (len1 + len2) / 2
+        gap_across = d_across - (size1 + size2) / 2
 
-            angle_delta = (second["angle"] - first["angle"] + np.pi / 2) % np.pi - np.pi / 2
-            angle = first["angle"] + angle_delta / 2
-            along = np.array([np.cos(angle), np.sin(angle)])
-            across = np.array([-np.sin(angle), np.cos(angle)])
-            first_along = first["points"] @ along
-            second_along = second["points"] @ along
-            first_across = first["points"] @ across
-            second_across = second["points"] @ across
+        same_line = d_across <= 0.6 * size and gap_along <= 2.5 * size
+        stacked = gap_across <= 1.25 * size and gap_along <= 0.75 * size
+        return same_line or stacked
 
-            along_gap = max(
-                0,
-                first_along.min() - second_along.max(),
-                second_along.min() - first_along.max(),
-            )
-            across_gap = max(
-                0,
-                first_across.min() - second_across.max(),
-                second_across.min() - first_across.max(),
-            )
-            across_center_distance = abs(
-                first["center"] @ across - second["center"] @ across
-            )
+    # 3. Merge related words into groups
+    groups = []
+    for word in words:
+        merged, others = [word], []
+        for group in groups:
+            if any(related(word, other) for other in group):
+                merged += group
+            else:
+                others.append(group)
+        groups = others + [merged]
 
-            same_line = (
-                across_center_distance <= 0.6 * scale
-                and along_gap <= 2.5 * scale
-            )
-            stacked_lines = (
-                across_gap <= 1.25 * scale
-                and along_gap <= 0.75 * scale
-            )
-            if same_line or stacked_lines:
-                union(i, j)
+    # 4. Order groups by font size (most important first),
+    #    keeping words inside each group in reading order
+    def position(word):
+        return word[1][1], word[1][0]
 
-    groups = {}
-    for index, detection in enumerate(detections):
-        groups.setdefault(find(index), []).append(detection)
+    def font_size(group):
+        return np.mean([w[3] for w in group])
 
-    ordered_groups = sorted(
-        groups.values(),
-        key=lambda group: (
-            min(item["center"][1] for item in group),
-            min(item["center"][0] for item in group),
-        ),
-    )
-    return [
-        [
-            item["text"]
-            for item in sorted(group, key=lambda item: (
-                item["center"][1], item["center"][0]
-            ))
-        ]
-        for group in ordered_groups
-    ]
-
+    groups.sort(key=font_size, reverse=True)
+    return [[w[0] for w in sorted(g, key=position)] for g in groups]
 
 posters_dir = Path("test posters")
 poster_details = []
